@@ -46,7 +46,6 @@ The plugin setUp is explicit; no keymaps are installed by the plugin:
 ```lua
 require("nvim-ai-complete").setup({
   bin = "nvim-ai-complete",
-  debounce = 90,
   keymaps = {
     trigger = "<S-Tab>",
     accept = "<A-A>",

@@ -1,9 +1,10 @@
 -- nvim-ai-complete: inline completion client for the nvim-ai-complete daemon.
 --
 -- The daemon owns the HTTP client (warm connection pool) and speaks NDJSON
--- over stdio. This client debounces keystrokes, sends the context around the
--- cursor, renders streamed snapshots as inline ghost text, and inserts the
--- accepted candidate as a single undo step.
+-- over stdio. This client sends the context around the cursor, renders
+-- streamed snapshots as inline ghost text, and inserts the accepted candidate
+-- as a single undo step. Completion is manual: the caller binds a key to
+-- `trigger`; nothing runs while typing.
 local M = {}
 
 local uv = vim.uv or vim.loop
@@ -11,7 +12,6 @@ local ns = vim.api.nvim_create_namespace("nvim-ai-complete")
 
 local opts = {
   bin = "nvim-ai-complete",
-  debounce = 90,
   deadline_ms = 2500,
   -- No keymaps of its own: the plugin exposes trigger/accept/dismiss/next and
   -- the Neovim config decides which keys call them (see :h map).
@@ -27,7 +27,6 @@ local S = {
   req = 0,
   active = 0,
   tick = 0,
-  timer = nil,
   ghost = nil,
   suggestion = nil,
   info = nil,
@@ -322,15 +321,6 @@ local function request(force)
   set_busy(true)
 end
 
-local function schedule()
-  if S.timer then
-    S.timer:stop()
-  else
-    S.timer = uv.new_timer()
-  end
-  S.timer:start(opts.debounce, 0, vim.schedule_wrap(request))
-end
-
 local function accept()
   local text = S.suggestion
   if not text or not current_request() then
@@ -385,10 +375,6 @@ function M.setup(user)
     callback = function()
       start()
     end,
-  })
-  vim.api.nvim_create_autocmd({ "TextChangedI", "TextChangedP" }, {
-    group = group,
-    callback = schedule,
   })
   vim.api.nvim_create_autocmd({ "InsertLeave", "BufLeave" }, {
     group = group,
