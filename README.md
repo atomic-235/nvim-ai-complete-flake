@@ -37,7 +37,9 @@ normalised, deduplicated and capped.
 Timing is latency-calibrated. `ttft_ms` is the expected time-to-first-token: it
 sets when the fallback model (`NVIM_AI_COMPLETE_FALLBACK_MODEL`) is hedged in.
 `op":"calibrate"` measures that value (`samples` probes, p50/p90) and persists it
-to `$XDG_STATE_HOME/nvim-ai-complete/calibration.json`; the next start uses it.
+to `$XDG_STATE_HOME/nvim-ai-complete/calibration.json`; the next start uses p50
+as the hedge point, and the client raises its request budget to `p90 + 1200ms`
+(`deadline_ms` is the floor, 10s the cap).
 A timeout that produced no first token reports the budget and names the
 recalibration command.
 
@@ -56,7 +58,7 @@ The plugin setUp is explicit; no keymaps are installed by the plugin:
 ```lua
 require("nvim-ai-complete").setup({
   bin = "nvim-ai-complete",
-  deadline_ms = 4000, -- total budget; raise it when the spinner keeps timing out
+  deadline_ms = 4000, -- floor; calibrated p90 extends it (p90 + 1200ms, max 10s)
   ttft_ms = nil,      -- nil = persisted calibration, then the daemon default
   calibrate_samples = 5,
   keymaps = {

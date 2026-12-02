@@ -116,11 +116,12 @@ fn calibration_from(samples: &[u64]) -> Option<Calibration> {
     })
 }
 
-/// Expected time-to-first-token: explicit request parameter, then calibration,
-/// then the env default, clamped to a sane range.
+/// Typical time-to-first-token used for hedging: explicit request parameter,
+/// then the calibrated median, then the env default. The p90 is reported
+/// separately: it drives the client's total budget, not the hedge point.
 fn effective_ttft(calibration: Option<&Calibration>, param: Option<u64>) -> u64 {
     let raw = param
-        .or_else(|| calibration.map(|c| c.ttft_p90))
+        .or_else(|| calibration.map(|c| c.ttft_p50))
         .or_else(|| env_nonempty("NVIM_AI_COMPLETE_TTFT_MS").and_then(|v| v.parse().ok()))
         .unwrap_or(DEFAULT_TTFT_MS);
     raw.clamp(MIN_TTFT_MS, MAX_HEDGE_MS)
@@ -974,9 +975,9 @@ mod tests {
     }
 
     #[test]
-    fn ttft_uses_calibration_p90() {
+    fn ttft_uses_calibration_p50_for_hedging() {
         let cal = Calibration { samples: 5, ttft_p50: 800, ttft_p90: 1600 };
-        assert_eq!(effective_ttft(Some(&cal), None), 1600);
+        assert_eq!(effective_ttft(Some(&cal), None), 800);
     }
 
     #[test]

@@ -77,6 +77,17 @@ local function clip_chars(str, max, from_start)
   return vim.fn.strcharpart(str, n - max, max)
 end
 
+-- Total request budget. Calibration pushes it past the p90 first-token time so
+-- a slow-but-alive upstream still gets to answer; the user can raise the floor
+-- with deadline_ms. Capped so a dead upstream cannot hold the spinner forever.
+local function budget_ms()
+  local ms = opts.deadline_ms
+  if S.calibration and S.calibration.ttft_p90 then
+    ms = math.max(ms, S.calibration.ttft_p90 + 1200)
+  end
+  return math.min(ms, 10000)
+end
+
 local function send(msg)
   if not S.job then
     return
@@ -237,7 +248,7 @@ local function handle(obj)
     elseif obj.reason == "timeout" then
       report(string.format(
         "timed out after %dms — run :NvimAiCompleteCalibrate to retune",
-        opts.deadline_ms
+        budget_ms()
       ), vim.log.levels.WARN)
     elseif obj.reason == "none" then
       report("no suggestion", vim.log.levels.INFO)
@@ -348,7 +359,7 @@ local function request(force)
     filetype = vim.bo.filetype,
     line_prefix = line:sub(1, col),
     node = node,
-    deadline_ms = opts.deadline_ms,
+    deadline_ms = budget_ms(),
   }
   if opts.ttft_ms then
     msg.ttft_ms = opts.ttft_ms

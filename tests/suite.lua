@@ -377,7 +377,7 @@ add_test("calibrate command reports latency", {
   at(0, function()
     notifications = {}
     scenario({ { events = { { delay_ms = 30, ev = "done", reason = "ok", items = {},
-      ttft_ms = 900, calibration = { samples = 3, ttft_p50 = 900, ttft_p90 = 1500 } } } } })
+      ttft_ms = 900, calibration = { samples = 3, ttft_p50 = 900, ttft_p90 = 5000 } } } } })
     new_buffer({ "function M.add(a, b)", "  " })
   end),
   at(100, function()
@@ -387,7 +387,7 @@ add_test("calibrate command reports latency", {
     eq(client.busy(), false, "busy after calibration")
     local found = false
     for _, m in ipairs(notifications) do
-      if m:find("calibrated", 1, true) and m:find("1500", 1, true) then
+      if m:find("calibrated", 1, true) and m:find("5000", 1, true) then
         found = true
       end
     end
@@ -399,6 +399,25 @@ add_test("calibrate command reports latency", {
       end
     end
     check(saw, "no calibrate op sent")
+  end),
+})
+
+add_test("calibrated p90 extends the budget", {
+  at(0, function()
+    scenario({ { events = { { delay_ms = 20, ev = "done", reason = "ok", items = { "x" } } } } })
+    new_buffer({ "function M.add(a, b)", "  " })
+  end),
+  at(100, function()
+    feed("<S-Tab>")
+  end),
+  at(500, function()
+    local last
+    for _, m in ipairs(messages()) do
+      if m.op == "complete" then
+        last = m
+      end
+    end
+    eq(last.deadline_ms, 6200, "calibrated budget")
   end),
 })
 
