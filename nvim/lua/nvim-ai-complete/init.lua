@@ -37,6 +37,7 @@ local S = {
   spin_buf = nil,
   config_warned = false,
   last_error = nil,
+  last_report = nil,
 }
 
 local deny = {
@@ -135,6 +136,15 @@ local function set_busy(value)
   end)
 end
 
+-- Every outcome must reach the user: a silent timeout looks like a hang.
+local function report(msg, level)
+  if msg == S.last_report then
+    return
+  end
+  S.last_report = msg
+  vim.notify("nvim-ai-complete: " .. msg, level)
+end
+
 local function clear_ghost()
   if S.ghost and S.buf and vim.api.nvim_buf_is_valid(S.buf) then
     pcall(vim.api.nvim_buf_del_extmark, S.buf, ns, S.ghost)
@@ -207,11 +217,13 @@ local function handle(obj)
     S.items = obj.items or {}
     S.idx = 1
     if obj.reason == "error" and type(obj.error) == "string" then
-      local err = obj.error
-      if err ~= S.last_error then
-        S.last_error = err
-        vim.notify("nvim-ai-complete: " .. err, vim.log.levels.WARN)
-      end
+      report(obj.error, vim.log.levels.WARN)
+    elseif obj.reason == "timeout" then
+      report("timed out waiting for a suggestion", vim.log.levels.WARN)
+    elseif obj.reason == "none" then
+      report("no suggestion", vim.log.levels.INFO)
+    elseif obj.reason == "ok" then
+      S.last_report = nil
     end
     if not current_request() then
       return
@@ -248,7 +260,8 @@ local function start()
   if S.job then
     return
   end
-  S.job = vim.fn.jobstart({ opts.bin }, {
+  local cmd = type(opts.bin) == "table" and opts.bin or { opts.bin }
+  S.job = vim.fn.jobstart(cmd, {
     stdin = "pipe",
     stdout_buffered = false,
     on_stdout = on_stdout,

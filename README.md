@@ -54,3 +54,22 @@ require("nvim-ai-complete").setup({
   },
 })
 ```
+
+## Tests
+
+Rust unit tests (parsing, normalization, prose filter):
+
+```bash
+cargo test
+```
+
+Client tests run nvim in a real tmux pane (insert mode needs a terminal) against
+a scripted Lua mock daemon, covering: manual-only trigger, progress spinner,
+streamed partials, accept/next/dismiss, cursor-move cancellation, stale-response
+suppression, outcome reporting, and the buffer denylist.
+
+```bash
+TEST_DIR="$PWD/tests" nvim --headless -u NONE -c "luafile $PWD/tests/run.lua"
+```
+
+Exit code is nonzero on any failure; per-test results land in `tests/results.txt`.

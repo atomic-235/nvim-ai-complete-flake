@@ -683,3 +683,124 @@ async fn main() -> std::io::Result<()> {
     let _ = writer_handle.await;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // first_item: incremental decoding of items[0] from a partial JSON body.
+    #[test]
+    fn open_string_streams() {
+        assert_eq!(first_item(r#"{"items":["ret"#), Some("ret".to_string()));
+    }
+
+    #[test]
+    fn closed_string_returns_item() {
+        assert_eq!(first_item(r#"{"items":["a\nb"]}"#), Some("a\nb".to_string()));
+    }
+
+    #[test]
+    fn escapes_decode() {
+        assert_eq!(first_item(r#"{"items":["x\"y\\z"]}"#), Some("x\"y\\z".to_string()));
+    }
+
+    #[test]
+    fn incomplete_unicode_waits() {
+        assert_eq!(first_item(r#"{"items":["\u00"#), Some("".to_string()));
+    }
+
+    #[test]
+    fn lone_trailing_backslash_waits() {
+        assert_eq!(first_item(r#"{"items":["ab\"#), Some("ab".to_string()));
+    }
+
+    #[test]
+    fn empty_array_has_no_item() {
+        assert_eq!(first_item(r#"{"items":[]}"#), None);
+    }
+
+    // normalize: strip prefix echo, strip overlapping suffix, trim, bound size.
+    #[test]
+    fn strips_full_prefix_echo() {
+        assert_eq!(normalize("let x = 1", "let x = ", ""), Some(" 1".to_string()));
+    }
+
+    #[test]
+    fn strips_last_identifier_token_echo() {
+        assert_eq!(normalize("name()", "    self.nam", ""), Some("e()".to_string()));
+    }
+
+    #[test]
+    fn short_token_is_not_echo() {
+        assert_eq!(normalize("name()", "    self.na", ""), Some("name()".to_string()));
+    }
+
+    #[test]
+    fn strips_single_closer_suffix() {
+        assert_eq!(normalize("foo()", "", ")\n}"), Some("foo(".to_string()));
+    }
+
+    #[test]
+    fn keeps_single_non_closer_suffix() {
+        assert_eq!(normalize("fox", "", "x"), Some("fox".to_string()));
+    }
+
+    #[test]
+    fn trims_trailing_blank_lines() {
+        assert_eq!(normalize("a\nb\n\n", "", ""), Some("a\nb".to_string()));
+    }
+
+    #[test]
+    fn empty_is_rejected() {
+        assert_eq!(normalize("   ", "", ""), None);
+    }
+
+    #[test]
+    fn too_many_lines_rejected() {
+        let item = (1..=9).map(|i| i.to_string()).collect::<Vec<_>>().join("\n");
+        assert_eq!(normalize(&item, "", ""), None);
+    }
+
+    #[test]
+    fn too_long_rejected() {
+        assert_eq!(normalize(&"x".repeat(401), "", ""), None);
+    }
+
+    #[test]
+    fn leading_newlines_trimmed_on_empty_line() {
+        assert_eq!(normalize("\n\nfoo", "", "\nbar"), Some("foo".to_string()));
+    }
+
+    // looks_like_prose: reject prose, exempt comments/strings and prose files.
+    #[test]
+    fn prose_opener_rejected() {
+        assert!(looks_like_prose("The function returns the value", "block", "rust"));
+    }
+
+    #[test]
+    fn code_accepted() {
+        assert!(!looks_like_prose("return x + 1", "block", "rust"));
+    }
+
+    #[test]
+    fn fences_rejected() {
+        assert!(looks_like_prose("```\nfoo\n```", "block", "rust"));
+    }
+
+    #[test]
+    fn comment_node_exempt() {
+        assert!(!looks_like_prose("The value is computed", "comment", "rust"));
+    }
+
+    #[test]
+    fn prose_filetype_exempt() {
+        assert!(!looks_like_prose("The value is computed", "block", "markdown"));
+    }
+
+    #[test]
+    fn validate_filters_prose() {
+        let ctx = Ctx { before: "", after: "", filetype: "lua", line_prefix: "  ", node: "block" };
+        let raw = vec!["return a + b".to_string(), "The explanation".to_string()];
+        assert_eq!(validate_items(&raw, &ctx), vec!["return a + b".to_string()]);
+    }
+}
