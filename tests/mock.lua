@@ -43,7 +43,7 @@ local function handle(msg)
     end
     pending[msg.id] = nil
     emit({ id = msg.id or 0, ev = "done", reason = "cancelled", items = {}, error = vim.NIL })
-  elseif msg.op == "complete" then
+  elseif msg.op == "complete" or msg.op == "calibrate" then
     local sc = scenario()
     local t = sc.wait_ms or 0
     local ids = {}

@@ -12,7 +12,11 @@ local ns = vim.api.nvim_create_namespace("nvim-ai-complete")
 
 local opts = {
   bin = "nvim-ai-complete",
-  deadline_ms = 2500,
+  deadline_ms = 4000,
+  -- Expected time-to-first-token. nil = use the daemon's calibration, then its
+  -- NVIM_AI_COMPLETE_TTFT_MS default. It sets when the fallback model starts.
+  ttft_ms = nil,
+  calibrate_samples = 5,
   -- No keymaps of its own: the plugin exposes trigger/accept/dismiss/next and
   -- the Neovim config decides which keys call them (see :h map).
   keymaps = {},
@@ -204,6 +208,9 @@ local function handle(obj)
       S.config_warned = true
       vim.notify("nvim-ai-complete: " .. obj.error, vim.log.levels.ERROR)
     end
+    if obj.calibration then
+      S.calibration = obj.calibration
+    end
     return
   end
   if obj.id ~= S.active then
@@ -216,10 +223,22 @@ local function handle(obj)
     S.done_id = obj.id
     S.items = obj.items or {}
     S.idx = 1
-    if obj.reason == "error" and type(obj.error) == "string" then
+    if obj.calibration then
+      local cal = obj.calibration
+      S.calibration = cal
+      report(string.format(
+        "calibrated: ttft p50=%dms p90=%dms (%d samples)",
+        cal.ttft_p50,
+        cal.ttft_p90,
+        cal.samples
+      ), vim.log.levels.INFO)
+    elseif obj.reason == "error" and type(obj.error) == "string" then
       report(obj.error, vim.log.levels.WARN)
     elseif obj.reason == "timeout" then
-      report("timed out waiting for a suggestion", vim.log.levels.WARN)
+      report(string.format(
+        "timed out after %dms — run :NvimAiCompleteCalibrate to retune",
+        opts.deadline_ms
+      ), vim.log.levels.WARN)
     elseif obj.reason == "none" then
       report("no suggestion", vim.log.levels.INFO)
     elseif obj.reason == "ok" then
@@ -321,7 +340,7 @@ local function request(force)
   clear_ghost()
 
   send({ op = "cancel", id = S.req - 1 })
-  send({
+  local msg = {
     op = "complete",
     id = S.req,
     before = clip_chars(before, 6000, false),
@@ -330,7 +349,11 @@ local function request(force)
     line_prefix = line:sub(1, col),
     node = node,
     deadline_ms = opts.deadline_ms,
-  })
+  }
+  if opts.ttft_ms then
+    msg.ttft_ms = opts.ttft_ms
+  end
+  send(msg)
   set_busy(true)
 end
 
@@ -354,6 +377,22 @@ end
 
 function M.busy()
   return S.busy
+end
+
+function M.calibrate()
+  start()
+  if not S.job then
+    return
+  end
+  S.req = S.req + 1
+  S.active = S.req
+  S.info = nil
+  S.done_id = 0
+  S.items = {}
+  clear_ghost()
+  set_busy(true)
+  send({ op = "cancel", id = S.req - 1 })
+  send({ op = "calibrate", id = S.req, samples = opts.calibrate_samples })
 end
 
 function M.setup(user)
@@ -408,6 +447,10 @@ function M.setup(user)
       vim.keymap.set("i", lhs, actions[action], { desc = "AI completion: " .. action })
     end
   end
+
+  vim.api.nvim_create_user_command("NvimAiCompleteCalibrate", function()
+    M.calibrate()
+  end, { desc = "Measure completion latency (TTFT) and retune timing" })
 
   M.opts = opts
   return M

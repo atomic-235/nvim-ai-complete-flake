@@ -29,9 +29,11 @@ use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 
 const PROTO: u64 = 1;
-const HEDGE_MS: u64 = 450;
 const COALESCE_MS: u64 = 30;
-const DEFAULT_DEADLINE_MS: u64 = 2500;
+const DEFAULT_DEADLINE_MS: u64 = 4000;
+const DEFAULT_TTFT_MS: u64 = 1500;
+const MIN_TTFT_MS: u64 = 200;
+const MAX_HEDGE_MS: u64 = 3000;
 const MAX_ITEMS: usize = 2;
 const MAX_LINES: usize = 8;
 const MAX_CHARS: usize = 400;
@@ -54,6 +56,10 @@ struct InMsg {
     node: String,
     #[serde(default = "default_deadline")]
     deadline_ms: u64,
+    #[serde(default)]
+    ttft_ms: Option<u64>,
+    #[serde(default)]
+    samples: Option<usize>,
 }
 
 fn default_deadline() -> u64 {
@@ -75,6 +81,79 @@ struct Done {
     reason: &'static str,
     items: Vec<String>,
     error: Option<String>,
+    ttft_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    calibration: Option<Calibration>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+struct Calibration {
+    samples: usize,
+    ttft_p50: u64,
+    ttft_p90: u64,
+}
+
+/// Nearest-rank percentile; 0 for an empty slice.
+fn percentile(values: &[u64], pct: u32) -> u64 {
+    if values.is_empty() {
+        return 0;
+    }
+    let mut v = values.to_vec();
+    v.sort_unstable();
+    let n = v.len();
+    let rank = ((pct as usize * n) + 99) / 100;
+    v[rank.clamp(1, n) - 1]
+}
+
+fn calibration_from(samples: &[u64]) -> Option<Calibration> {
+    if samples.is_empty() {
+        return None;
+    }
+    Some(Calibration {
+        samples: samples.len(),
+        ttft_p50: percentile(samples, 50),
+        ttft_p90: percentile(samples, 90),
+    })
+}
+
+/// Expected time-to-first-token: explicit request parameter, then calibration,
+/// then the env default, clamped to a sane range.
+fn effective_ttft(calibration: Option<&Calibration>, param: Option<u64>) -> u64 {
+    let raw = param
+        .or_else(|| calibration.map(|c| c.ttft_p90))
+        .or_else(|| env_nonempty("NVIM_AI_COMPLETE_TTFT_MS").and_then(|v| v.parse().ok()))
+        .unwrap_or(DEFAULT_TTFT_MS);
+    raw.clamp(MIN_TTFT_MS, MAX_HEDGE_MS)
+}
+
+/// Start the fallback model once the primary has had its expected TTFT.
+fn hedge_delay(ttft: u64) -> u64 {
+    ttft.clamp(MIN_TTFT_MS, MAX_HEDGE_MS)
+}
+
+fn calibration_path() -> Option<std::path::PathBuf> {
+    let base = match env_nonempty("XDG_STATE_HOME") {
+        Some(dir) => std::path::PathBuf::from(dir),
+        None => std::path::PathBuf::from(env_nonempty("HOME")?).join(".local/state"),
+    };
+    Some(base.join("nvim-ai-complete").join("calibration.json"))
+}
+
+fn load_calibration() -> Option<Calibration> {
+    let text = std::fs::read_to_string(calibration_path()?).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn save_calibration(cal: &Calibration) {
+    let Some(path) = calibration_path() else {
+        return;
+    };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(text) = serde_json::to_string_pretty(cal) {
+        let _ = std::fs::write(path, text);
+    }
 }
 
 enum Out {
@@ -89,6 +168,8 @@ struct Cfg {
     hedge_model: Option<String>,
     venice: bool,
     config_error: Option<String>,
+    calibration: Option<Calibration>,
+    ttft_ms: u64,
 }
 
 struct Ctx<'a> {
@@ -371,8 +452,10 @@ async fn run_model(
     source: u8,
     winner: Arc<AtomicU8>,
     last: Arc<Mutex<Option<String>>>,
+    ttft: Arc<AtomicU64>,
     out: mpsc::UnboundedSender<Out>,
 ) -> Result<Vec<String>, String> {
+    let started = Instant::now();
     let body = body(&cfg, &ctx.as_ctx(), &model);
     let response = http
         .post(&cfg.endpoint)
@@ -413,6 +496,14 @@ async fn run_model(
         else {
             continue;
         };
+        if !content.is_empty() {
+            let _ = ttft.compare_exchange(
+                0,
+                started.elapsed().as_millis() as u64,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+        }
         json_text.push_str(content);
 
         if let Some(item) = first_item(&json_text) {
@@ -463,6 +554,60 @@ async fn run_model(
     Ok(validate_items(&raw, &ctx_slice))
 }
 
+/// Minimal request used only to measure time-to-first-token. Drops the stream
+/// as soon as any content arrives, so a calibration sample costs a few tokens.
+async fn probe_ttft(
+    cfg: Arc<Cfg>,
+    http: reqwest::Client,
+    ctx: Arc<ContextOwned>,
+) -> Result<u64, String> {
+    let started = Instant::now();
+    let body = body(&cfg, &ctx.as_ctx(), &cfg.model);
+    let response = http
+        .post(&cfg.endpoint)
+        .bearer_auth(&cfg.key)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("request failed: {e}"))?;
+    if !response.status().is_success() {
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        return Err(format!(
+            "HTTP {status}: {}",
+            text.chars().take(160).collect::<String>()
+        ));
+    }
+    let mut events = response.bytes_stream().eventsource();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(READ_TIMEOUT_MS);
+    loop {
+        let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let next = match timeout(remain, events.next()).await {
+            Ok(Some(event)) => event,
+            Ok(None) => return Err("stream ended before the first token".to_string()),
+            Err(_) => return Err("no first token before the read timeout".to_string()),
+        };
+        let event = next.map_err(|e| format!("stream failed: {e}"))?;
+        if event.data.trim().is_empty() || event.data.trim() == "[DONE]" {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(&event.data) else {
+            continue;
+        };
+        if let Some(content) = value
+            .get("choices")
+            .and_then(|c| c.get(0))
+            .and_then(|c| c.get("delta"))
+            .and_then(|d| d.get("content"))
+            .and_then(Value::as_str)
+        {
+            if !content.is_empty() {
+                return Ok(started.elapsed().as_millis() as u64);
+            }
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
     let (tx, mut rx) = mpsc::unbounded_channel::<Out>();
@@ -486,6 +631,7 @@ async fn main() -> std::io::Result<()> {
     };
 
     let endpoint_result = endpoint();
+    let calibration = load_calibration();
     let cfg = Arc::new(Cfg {
         endpoint: endpoint_result.clone().unwrap_or_default(),
         key: env_nonempty("OPENAI_API_KEY").unwrap_or_default(),
@@ -496,6 +642,8 @@ async fn main() -> std::io::Result<()> {
             .map(|e| e.contains("venice"))
             .unwrap_or(false),
         config_error: endpoint_result.err(),
+        ttft_ms: effective_ttft(calibration.as_ref(), None),
+        calibration,
     });
     let http = match http() {
         Ok(http) => http,
@@ -528,6 +676,8 @@ async fn main() -> std::io::Result<()> {
                     "op": "hello", "proto": PROTO,
                     "version": env!("CARGO_PKG_VERSION"),
                     "error": cfg.config_error,
+                    "ttft_ms": cfg.ttft_ms,
+                    "calibration": cfg.calibration,
                 });
                 if let Ok(mut guard) = writer.lock() {
                     let _ = writeln!(guard, "{hello}");
@@ -548,6 +698,8 @@ async fn main() -> std::io::Result<()> {
                             reason: "cancelled",
                             items: Vec::new(),
                             error: None,
+                            ttft_ms: None,
+                            calibration: None,
                         };
                         let _ = tx.send(Out::Done(done));
                     }
@@ -566,12 +718,19 @@ async fn main() -> std::io::Result<()> {
                         reason: "error",
                         items: Vec::new(),
                         error: Some(err.clone()),
+                        ttft_ms: None,
+                        calibration: None,
                     };
                     let _ = tx.send(Out::Done(done));
                     continue;
                 }
 
                 let deadline = Duration::from_millis(msg.deadline_ms.max(500));
+                // Expected TTFT: request parameter, else the persisted
+                // calibration, else the env default. It sets when the fallback
+                // model starts, so the hedge tracks real upstream latency.
+                let hedge_after = hedge_delay(effective_ttft(cfg.calibration.as_ref(), msg.ttft_ms));
+                let ttft: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
                 let ctx = Arc::new(ContextOwned {
                     before: msg.before,
                     after: msg.after,
@@ -594,9 +753,10 @@ async fn main() -> std::io::Result<()> {
                         let ctx = ctx.clone();
                         let winner = winner.clone();
                         let last = last.clone();
+                        let ttft = ttft.clone();
                         let tx = tx.clone();
                         let model = cfg.model.clone();
-                        async move { run_model(cfg, http, ctx, model, id, 1, winner, last, tx).await }
+                        async move { run_model(cfg, http, ctx, model, id, 1, winner, last, ttft, tx).await }
                     });
 
                     if let Some(hedge_model) = cfg.hedge_model.clone() {
@@ -606,10 +766,11 @@ async fn main() -> std::io::Result<()> {
                             let ctx = ctx.clone();
                             let winner = winner.clone();
                             let last = last.clone();
+                            let ttft = ttft.clone();
                             let tx = tx.clone();
                             async move {
-                                sleep(Duration::from_millis(HEDGE_MS)).await;
-                                run_model(cfg, http, ctx, hedge_model, id, 2, winner, last, tx)
+                                sleep(Duration::from_millis(hedge_after)).await;
+                                run_model(cfg, http, ctx, hedge_model, id, 2, winner, last, ttft, tx)
                                     .await
                             }
                         });
@@ -660,12 +821,79 @@ async fn main() -> std::io::Result<()> {
                     let mut seen = HashSet::new();
                     items.retain(|item| seen.insert(item.clone()));
                     items.truncate(MAX_ITEMS);
+                    let measured = ttft.load(Ordering::SeqCst);
                     let done = Done {
                         id,
                         ev: "done",
                         reason,
                         items,
                         error: if reason == "error" { last_error } else { None },
+                        ttft_ms: (measured > 0).then_some(measured),
+                        calibration: None,
+                    };
+                    let _ = tx.send(Out::Done(done));
+                }));
+            }
+            "calibrate" => {
+                if let Some(worker) = worker.take() {
+                    worker.abort();
+                }
+                let id = msg.id;
+                current_id.store(id, Ordering::SeqCst);
+                if let Some(err) = &cfg.config_error {
+                    let done = Done {
+                        id,
+                        ev: "done",
+                        reason: "error",
+                        items: Vec::new(),
+                        error: Some(err.clone()),
+                        ttft_ms: None,
+                        calibration: None,
+                    };
+                    let _ = tx.send(Out::Done(done));
+                    continue;
+                }
+                let samples = msg.samples.unwrap_or(5).clamp(1, 10);
+                let cfg = cfg.clone();
+                let http = http.clone();
+                let tx = tx.clone();
+                worker = Some(tokio::spawn(async move {
+                    let probe_ctx = Arc::new(ContextOwned {
+                        before: "fn add(a: i32, b: i32) -> i32 {\n    ".to_string(),
+                        after: "\n}".to_string(),
+                        filetype: "rust".to_string(),
+                        line_prefix: "    ".to_string(),
+                        node: "block".to_string(),
+                    });
+                    let mut ttfts = Vec::new();
+                    let mut last_err = None;
+                    for _ in 0..samples {
+                        match probe_ttft(cfg.clone(), http.clone(), probe_ctx.clone()).await {
+                            Ok(ms) => ttfts.push(ms),
+                            Err(err) => last_err = Some(err),
+                        }
+                    }
+                    let done = if let Some(cal) = calibration_from(&ttfts) {
+                        save_calibration(&cal);
+                        Done {
+                            id,
+                            ev: "done",
+                            reason: "ok",
+                            items: Vec::new(),
+                            error: None,
+                            ttft_ms: Some(cal.ttft_p50),
+                            calibration: Some(cal),
+                        }
+                    } else {
+                        Done {
+                            id,
+                            ev: "done",
+                            reason: "error",
+                            items: Vec::new(),
+                            error: last_err.or_else(|| Some("calibration produced no samples".to_string())),
+                            ttft_ms: None,
+                            calibration: None,
+                        }
                     };
                     let _ = tx.send(Out::Done(done));
                 }));
@@ -717,6 +945,59 @@ mod tests {
     #[test]
     fn empty_array_has_no_item() {
         assert_eq!(first_item(r#"{"items":[]}"#), None);
+    }
+
+    // TTFT calibration: percentile, sample summary, parameter precedence.
+    #[test]
+    fn percentile_nearest_rank() {
+        assert_eq!(percentile(&[], 50), 0);
+        assert_eq!(percentile(&[100], 50), 100);
+        assert_eq!(percentile(&[100, 200], 50), 100);
+        assert_eq!(percentile(&[100, 200], 90), 200);
+        assert_eq!(percentile(&[1, 2, 3, 4, 5], 90), 5);
+        assert_eq!(percentile(&[5, 4, 3, 2, 1], 50), 3);
+    }
+
+    #[test]
+    fn calibration_summarises_samples() {
+        let cal = calibration_from(&[100, 200, 300]).unwrap();
+        assert_eq!(cal.samples, 3);
+        assert_eq!(cal.ttft_p50, 200);
+        assert_eq!(cal.ttft_p90, 300);
+        assert_eq!(calibration_from(&[]), None);
+    }
+
+    #[test]
+    fn ttft_param_beats_calibration() {
+        let cal = Calibration { samples: 5, ttft_p50: 800, ttft_p90: 1600 };
+        assert_eq!(effective_ttft(Some(&cal), Some(900)), 900);
+    }
+
+    #[test]
+    fn ttft_uses_calibration_p90() {
+        let cal = Calibration { samples: 5, ttft_p50: 800, ttft_p90: 1600 };
+        assert_eq!(effective_ttft(Some(&cal), None), 1600);
+    }
+
+    #[test]
+    fn ttft_default_and_clamp() {
+        assert_eq!(effective_ttft(None, None), DEFAULT_TTFT_MS);
+        assert_eq!(effective_ttft(None, Some(1)), MIN_TTFT_MS);
+        assert_eq!(effective_ttft(None, Some(99999)), MAX_HEDGE_MS);
+    }
+
+    #[test]
+    fn hedge_tracks_ttft() {
+        assert_eq!(hedge_delay(1200), 1200);
+        assert_eq!(hedge_delay(1), MIN_TTFT_MS);
+        assert_eq!(hedge_delay(99999), MAX_HEDGE_MS);
+    }
+
+    #[test]
+    fn calibration_roundtrips_json() {
+        let cal = Calibration { samples: 5, ttft_p50: 800, ttft_p90: 1600 };
+        let text = serde_json::to_string(&cal).unwrap();
+        assert_eq!(serde_json::from_str::<Calibration>(&text).unwrap(), cal);
     }
 
     // normalize: strip prefix echo, strip overlapping suffix, trim, bound size.

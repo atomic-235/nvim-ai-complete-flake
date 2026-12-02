@@ -21,21 +21,31 @@ Newline-delimited JSON over stdio:
 
 ```
 in : {"op":"hello","proto":1}
-     {"op":"complete","id":N,"before":..,"after":..,"filetype":..,"line_prefix":..,"node":..}
+     {"op":"complete","id":N,"before":..,"after":..,"filetype":..,"line_prefix":..,
+      "node":..,"deadline_ms":..,"ttft_ms":..}
+     {"op":"calibrate","id":N,"samples":K}
      {"op":"cancel","id":N}
 out: {"id":N,"ev":"partial","idx":0,"text":"..."}
-     {"id":N,"ev":"done","reason":"ok|none|timeout","items":["..."]}
+     {"id":N,"ev":"done","reason":"ok|none|timeout|error|cancelled","items":["..."],
+      "ttft_ms":..,"calibration":{"samples":K,"ttft_p50":..,"ttft_p90":..}}
 ```
 
 Output is constrained by a strict `response_format` JSON schema
 (`{"items": [string]}`); a local lexical pass rejects prose; candidates are
-normalised, deduplicated and capped. A second model
-(`NVIM_AI_COMPLETE_FALLBACK_MODEL`) is hedged in after 450 ms without content.
+normalised, deduplicated and capped.
+
+Timing is latency-calibrated. `ttft_ms` is the expected time-to-first-token: it
+sets when the fallback model (`NVIM_AI_COMPLETE_FALLBACK_MODEL`) is hedged in.
+`op":"calibrate"` measures that value (`samples` probes, p50/p90) and persists it
+to `$XDG_STATE_HOME/nvim-ai-complete/calibration.json`; the next start uses it.
+A timeout that produced no first token reports the budget and names the
+recalibration command.
 
 ## Environment
 
 `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `NVIM_AI_COMPLETE_MODEL` (fallback
-`AI_MODEL_FAST`), `NVIM_AI_COMPLETE_FALLBACK_MODEL`.
+`AI_MODEL_FAST`), `NVIM_AI_COMPLETE_FALLBACK_MODEL`,
+`NVIM_AI_COMPLETE_TTFT_MS` (expected time-to-first-token, default 1500).
 `HTTPS_PROXY` is honoured, and `SSL_CERT_FILE` is trusted via
 `rustls-tls-native-roots`.
 
@@ -46,6 +56,9 @@ The plugin setUp is explicit; no keymaps are installed by the plugin:
 ```lua
 require("nvim-ai-complete").setup({
   bin = "nvim-ai-complete",
+  deadline_ms = 4000, -- total budget; raise it when the spinner keeps timing out
+  ttft_ms = nil,      -- nil = persisted calibration, then the daemon default
+  calibrate_samples = 5,
   keymaps = {
     trigger = "<S-Tab>",
     accept = "<A-A>",
@@ -53,6 +66,9 @@ require("nvim-ai-complete").setup({
     dismiss = "<A-e>",
   },
 })
+
+After setup, `:NvimAiCompleteCalibrate` measures the endpoint and stores the
+result; the timeout notification points at it.
 ```
 
 ## Tests

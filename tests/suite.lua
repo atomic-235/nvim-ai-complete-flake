@@ -124,6 +124,8 @@ end
 
 client.setup({
   bin = { vim.v.progpath, "--headless", "--clean", "-l", here .. "/mock.lua" },
+  ttft_ms = 1234,
+  deadline_ms = 4000,
   keymaps = { trigger = "<S-Tab>", accept = "<A-A>", next = "<A-]>", dismiss = "<A-e>" },
 })
 
@@ -333,6 +335,7 @@ add_test("timeout is reported", {
   at(500, function()
     eq(client.busy(), false, "busy after timeout")
     check(#notifications > 0, "timeout was silent")
+    check(notifications[1]:find("NvimAiCompleteCalibrate", 1, true), "no recalibrate advice: " .. notifications[1])
   end),
 })
 
@@ -347,6 +350,55 @@ add_test("empty result is reported", {
   end),
   at(500, function()
     check(#notifications > 0, "empty result was silent")
+  end),
+})
+
+add_test("request carries the ttft parameter", {
+  at(0, function()
+    scenario({ { events = { { delay_ms = 20, ev = "done", reason = "ok", items = { "x" } } } } })
+    new_buffer({ "function M.add(a, b)", "  " })
+  end),
+  at(100, function()
+    feed("<S-Tab>")
+  end),
+  at(500, function()
+    local last
+    for _, m in ipairs(messages()) do
+      if m.op == "complete" then
+        last = m
+      end
+    end
+    check(last ~= nil, "no request logged")
+    eq(last.ttft_ms, 1234, "ttft_ms in request")
+  end),
+})
+
+add_test("calibrate command reports latency", {
+  at(0, function()
+    notifications = {}
+    scenario({ { events = { { delay_ms = 30, ev = "done", reason = "ok", items = {},
+      ttft_ms = 900, calibration = { samples = 3, ttft_p50 = 900, ttft_p90 = 1500 } } } } })
+    new_buffer({ "function M.add(a, b)", "  " })
+  end),
+  at(100, function()
+    vim.cmd("NvimAiCompleteCalibrate")
+  end),
+  at(600, function()
+    eq(client.busy(), false, "busy after calibration")
+    local found = false
+    for _, m in ipairs(notifications) do
+      if m:find("calibrated", 1, true) and m:find("1500", 1, true) then
+        found = true
+      end
+    end
+    check(found, "no calibration summary: " .. vim.inspect(notifications))
+    local saw = false
+    for _, m in ipairs(messages()) do
+      if m.op == "calibrate" then
+        saw = true
+      end
+    end
+    check(saw, "no calibrate op sent")
   end),
 })
 

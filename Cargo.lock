@@ -504,7 +504,7 @@ dependencies = [
 
 [[package]]
 name = "nvim-ai-complete"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "eventsource-stream",
  "futures-util",
