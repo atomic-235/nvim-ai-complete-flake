@@ -17,6 +17,8 @@ local opts = {
   -- NVIM_AI_COMPLETE_TTFT_MS default. It sets when the fallback model starts.
   ttft_ms = nil,
   calibrate_samples = 5,
+  -- Optional override; nil = samples * 12s + 3s (per-probe read timeout + slack).
+  calibrate_timeout_ms = nil,
   -- No keymaps of its own: the plugin exposes trigger/accept/dismiss/next and
   -- the Neovim config decides which keys call them (see :h map).
   keymaps = {},
@@ -42,6 +44,8 @@ local S = {
   config_warned = false,
   last_error = nil,
   last_report = nil,
+  calibrating = false,
+  cal_timer = nil,
 }
 
 local deny = {
@@ -86,6 +90,10 @@ local function budget_ms()
     ms = math.max(ms, S.calibration.ttft_p90 + 1200)
   end
   return math.min(ms, 10000)
+end
+
+local function echo_status(msg)
+  vim.api.nvim_echo({ { "nvim-ai-complete: " .. msg } }, true, {})
 end
 
 local function send(msg)
@@ -227,10 +235,32 @@ local function handle(obj)
   if obj.id ~= S.active then
     return
   end
+  if obj.ev == "calibration" then
+    if type(obj.ttft_ms) == "number" then
+      echo_status(string.format(
+        "calibrating %d/%d: ttft %dms",
+        obj.sample,
+        obj.samples,
+        obj.ttft_ms
+      ))
+    else
+      echo_status(string.format(
+        "calibrating %d/%d: %s",
+        obj.sample,
+        obj.samples,
+        obj.error or "failed"
+      ))
+    end
+    return
+  end
   if obj.ev == "done" then
     -- Clear busy before the position guard: a `done` that arrives after a
     -- cursor move must not leave the spinner running.
     set_busy(false)
+    S.calibrating = false
+    if S.cal_timer then
+      S.cal_timer:stop()
+    end
     S.done_id = obj.id
     S.items = obj.items or {}
     S.idx = 1
@@ -238,10 +268,11 @@ local function handle(obj)
       local cal = obj.calibration
       S.calibration = cal
       report(string.format(
-        "calibrated: ttft p50=%dms p90=%dms (%d samples)",
+        "calibrated: ttft p50=%dms p90=%dms (%d samples), budget %dms",
         cal.ttft_p50,
         cal.ttft_p90,
-        cal.samples
+        cal.samples,
+        budget_ms()
       ), vim.log.levels.INFO)
     elseif obj.reason == "error" and type(obj.error) == "string" then
       report(obj.error, vim.log.levels.WARN)
@@ -300,6 +331,10 @@ local function start()
       S.job = nil
       S.ready = false
       S.recv = ""
+      S.calibrating = false
+      if S.cal_timer then
+        S.cal_timer:stop()
+      end
       S.active = 0
       S.info = nil
       set_busy(false)
@@ -391,6 +426,10 @@ function M.busy()
 end
 
 function M.calibrate()
+  if S.calibrating then
+    echo_status("calibration already running")
+    return
+  end
   start()
   if not S.job then
     return
@@ -401,9 +440,30 @@ function M.calibrate()
   S.done_id = 0
   S.items = {}
   clear_ghost()
+  S.calibrating = true
   set_busy(true)
+  local samples = opts.calibrate_samples
+  echo_status(string.format(
+    "calibrating 0/%d samples (about %ds)…",
+    samples,
+    math.max(1, math.floor(samples * 2))
+  ))
+  local timeout = opts.calibrate_timeout_ms or (samples * 12000 + 3000)
+  if not S.cal_timer then
+    S.cal_timer = uv.new_timer()
+  end
+  S.cal_timer:start(timeout, 0, vim.schedule_wrap(function()
+    if not S.calibrating then
+      return
+    end
+    S.calibrating = false
+    set_busy(false)
+    send({ op = "cancel", id = S.active })
+    S.active = 0
+    report("calibration timed out — check the endpoint and retry", vim.log.levels.ERROR)
+  end))
   send({ op = "cancel", id = S.req - 1 })
-  send({ op = "calibrate", id = S.req, samples = opts.calibrate_samples })
+  send({ op = "calibrate", id = S.req, samples = samples })
 end
 
 function M.setup(user)
@@ -445,6 +505,9 @@ function M.setup(user)
       clear_ghost()
       S.suggestion = nil
       S.info = nil
+      if S.calibrating then
+        return
+      end
       send({ op = "cancel", id = S.active })
       S.active = 0
       set_busy(false)
@@ -468,6 +531,9 @@ function M.setup(user)
 end
 
 function M.dismiss()
+  if S.calibrating then
+    return
+  end
   clear_ghost()
   S.suggestion = nil
   S.info = nil

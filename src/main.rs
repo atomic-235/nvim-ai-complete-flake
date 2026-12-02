@@ -157,8 +157,19 @@ fn save_calibration(cal: &Calibration) {
     }
 }
 
+#[derive(Serialize)]
+struct CalibrationProgress {
+    id: u64,
+    ev: &'static str,
+    sample: usize,
+    samples: usize,
+    ttft_ms: Option<u64>,
+    error: Option<String>,
+}
+
 enum Out {
     Partial(Partial),
+    Calibration(CalibrationProgress),
     Done(Done),
 }
 
@@ -619,6 +630,7 @@ async fn main() -> std::io::Result<()> {
             while let Some(out) = rx.recv().await {
                 let value = match out {
                     Out::Partial(p) => serde_json::to_value(p),
+                    Out::Calibration(c) => serde_json::to_value(c),
                     Out::Done(d) => serde_json::to_value(d),
                 };
                 if let Ok(value) = value {
@@ -868,11 +880,26 @@ async fn main() -> std::io::Result<()> {
                     });
                     let mut ttfts = Vec::new();
                     let mut last_err = None;
-                    for _ in 0..samples {
-                        match probe_ttft(cfg.clone(), http.clone(), probe_ctx.clone()).await {
-                            Ok(ms) => ttfts.push(ms),
-                            Err(err) => last_err = Some(err),
-                        }
+                    for i in 0..samples {
+                        let (ttft_ms, error) =
+                            match probe_ttft(cfg.clone(), http.clone(), probe_ctx.clone()).await {
+                                Ok(ms) => {
+                                    ttfts.push(ms);
+                                    (Some(ms), None)
+                                }
+                                Err(err) => {
+                                    last_err = Some(err.clone());
+                                    (None, Some(err))
+                                }
+                            };
+                        let _ = tx.send(Out::Calibration(CalibrationProgress {
+                            id,
+                            ev: "calibration",
+                            sample: i + 1,
+                            samples,
+                            ttft_ms,
+                            error,
+                        }));
                     }
                     let done = if let Some(cal) = calibration_from(&ttfts) {
                         save_calibration(&cal);

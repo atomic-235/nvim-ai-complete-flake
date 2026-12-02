@@ -28,6 +28,12 @@ local notifications = {}
 vim.notify = function(msg)
   notifications[#notifications + 1] = tostring(msg)
 end
+local echos = {}
+vim.api.nvim_echo = function(chunks)
+  if chunks and chunks[1] and chunks[1][1] then
+    echos[#echos + 1] = chunks[1][1]
+  end
+end
 
 local results = {}
 local bufcount = 0
@@ -111,6 +117,7 @@ end
 
 local function reset(test)
   log_base = completes()
+  echos = {}
   dismiss()
 end
 
@@ -126,6 +133,8 @@ client.setup({
   bin = { vim.v.progpath, "--headless", "--clean", "-l", here .. "/mock.lua" },
   ttft_ms = 1234,
   deadline_ms = 4000,
+  calibrate_samples = 3,
+  calibrate_timeout_ms = 600,
   keymaps = { trigger = "<S-Tab>", accept = "<A-A>", next = "<A-]>", dismiss = "<A-e>" },
 })
 
@@ -376,18 +385,26 @@ add_test("request carries the ttft parameter", {
 add_test("calibrate command reports latency", {
   at(0, function()
     notifications = {}
-    scenario({ { events = { { delay_ms = 30, ev = "done", reason = "ok", items = {},
-      ttft_ms = 900, calibration = { samples = 3, ttft_p50 = 900, ttft_p90 = 5000 } } } } })
+    scenario({ { events = {
+      { delay_ms = 20, ev = "calibration", sample = 1, samples = 3, ttft_ms = 900 },
+      { delay_ms = 20, ev = "calibration", sample = 2, samples = 3, ttft_ms = 950 },
+      { delay_ms = 20, ev = "done", reason = "ok", items = {},
+        ttft_ms = 900, calibration = { samples = 3, ttft_p50 = 900, ttft_p90 = 5000 } },
+    } } })
     new_buffer({ "function M.add(a, b)", "  " })
   end),
   at(100, function()
     vim.cmd("NvimAiCompleteCalibrate")
+    local ack = table.concat(echos, "\n")
+    check(ack:find("calibrating 0/3", 1, true), "no immediate status: " .. ack)
   end),
   at(600, function()
     eq(client.busy(), false, "busy after calibration")
+    local progress = table.concat(echos, "\n")
+    check(progress:find("1/3", 1, true), "no sample progress: " .. progress)
     local found = false
     for _, m in ipairs(notifications) do
-      if m:find("calibrated", 1, true) and m:find("5000", 1, true) then
+      if m:find("calibrated", 1, true) and m:find("5000", 1, true) and m:find("budget 6200", 1, true) then
         found = true
       end
     end
@@ -418,6 +435,27 @@ add_test("calibrated p90 extends the budget", {
       end
     end
     eq(last.deadline_ms, 6200, "calibrated budget")
+  end),
+})
+
+add_test("calibration watchdog reports silence", {
+  at(0, function()
+    notifications = {}
+    scenario({ { events = {} } })
+    new_buffer({ "function M.add(a, b)", "  " })
+  end),
+  at(100, function()
+    vim.cmd("NvimAiCompleteCalibrate")
+  end),
+  at(900, function()
+    eq(client.busy(), false, "busy after watchdog")
+    local found = false
+    for _, m in ipairs(notifications) do
+      if m:find("calibration timed out", 1, true) then
+        found = true
+      end
+    end
+    check(found, "watchdog was silent: " .. vim.inspect(notifications))
   end),
 })
 
