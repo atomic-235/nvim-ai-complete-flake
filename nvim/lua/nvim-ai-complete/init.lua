@@ -33,6 +33,11 @@ local S = {
   info = nil,
   done_id = 0,
   warned = false,
+  busy = false,
+  spin = nil,
+  spin_buf = nil,
+  config_warned = false,
+  last_error = nil,
 }
 
 local deny = {
@@ -75,6 +80,62 @@ local function send(msg)
   pcall(vim.fn.chansend, S.job, vim.json.encode(msg) .. "\n")
 end
 
+local spin_frames = { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" }
+local spin_timer
+
+-- The statusline alone is easy to miss while looking at the cursor, so show a
+-- spinner right where the completion will appear, until the first partial.
+local function clear_spin()
+  if S.spin and S.spin_buf and vim.api.nvim_buf_is_valid(S.spin_buf) then
+    pcall(vim.api.nvim_buf_del_extmark, S.spin_buf, ns, S.spin)
+  end
+  S.spin = nil
+  S.spin_buf = nil
+end
+
+local function draw_spin()
+  clear_spin()
+  local info = S.info
+  if not S.busy or not info or S.suggestion then
+    return
+  end
+  if info.buf ~= vim.api.nvim_get_current_buf() or not vim.api.nvim_buf_is_valid(info.buf) then
+    return
+  end
+  local frame = spin_frames[math.floor(uv.now() / 100) % #spin_frames + 1]
+  S.spin, S.spin_buf = vim.api.nvim_buf_set_extmark(info.buf, ns, info.row, info.col, {
+    virt_text = { { frame, "Comment" } },
+    virt_text_pos = "inline",
+  }), info.buf
+end
+
+-- Busy state is what a statusline component renders: one request is in
+-- flight from the moment it is sent until its `done` (or a leave/dismiss).
+-- User NvimAiCompleteBusy/Idle lets the UI refresh immediately.
+local function set_busy(value)
+  value = value and true or false
+  if S.busy == value then
+    return
+  end
+  S.busy = value
+  if value then
+    if not spin_timer then
+      spin_timer = uv.new_timer()
+      spin_timer:start(80, 80, vim.schedule_wrap(draw_spin))
+    end
+  else
+    if spin_timer then
+      spin_timer:stop()
+    end
+    clear_spin()
+  end
+  vim.schedule(function()
+    vim.api.nvim_exec_autocmds("User", {
+      pattern = value and "NvimAiCompleteBusy" or "NvimAiCompleteIdle",
+    })
+  end)
+end
+
 local function clear_ghost()
   if S.ghost and S.buf and vim.api.nvim_buf_is_valid(S.buf) then
     pcall(vim.api.nvim_buf_del_extmark, S.buf, ns, S.ghost)
@@ -84,6 +145,7 @@ end
 
 local function render(text)
   clear_ghost()
+  clear_spin()
   S.suggestion = nil
   if not text or text == "" then
     return
@@ -119,13 +181,7 @@ local function current_request()
 end
 
 local function handle(obj)
-  if not obj or obj.id ~= S.active then
-    return
-  end
-  if obj.ev ~= "done" and obj.id == S.done_id then
-    return
-  end
-  if not current_request() then
+  if not obj then
     return
   end
   if obj.op == "hello" then
@@ -134,19 +190,42 @@ local function handle(obj)
       S.warned = true
       vim.notify("nvim-ai-complete: daemon protocol mismatch", vim.log.levels.WARN)
     end
+    -- e.g. OPENAI_BASE_URL is missing: without this every request just waits.
+    if type(obj.error) == "string" and not S.config_warned then
+      S.config_warned = true
+      vim.notify("nvim-ai-complete: " .. obj.error, vim.log.levels.ERROR)
+    end
     return
   end
-  if obj.ev == "partial" then
-    render(obj.text)
-  elseif obj.ev == "done" then
+  if obj.id ~= S.active then
+    return
+  end
+  if obj.ev == "done" then
+    -- Clear busy before the position guard: a `done` that arrives after a
+    -- cursor move must not leave the spinner running.
+    set_busy(false)
     S.done_id = obj.id
     S.items = obj.items or {}
     S.idx = 1
+    if obj.reason == "error" and type(obj.error) == "string" then
+      local err = obj.error
+      if err ~= S.last_error then
+        S.last_error = err
+        vim.notify("nvim-ai-complete: " .. err, vim.log.levels.WARN)
+      end
+    end
+    if not current_request() then
+      return
+    end
     if S.items[1] then
       render(S.items[1])
     else
       clear_ghost()
     end
+    return
+  end
+  if obj.ev == "partial" and obj.id ~= S.done_id and current_request() then
+    render(obj.text)
   end
 end
 
@@ -181,6 +260,7 @@ local function start()
       S.recv = ""
       S.active = 0
       S.info = nil
+      set_busy(false)
       clear_ghost()
     end,
   })
@@ -239,6 +319,7 @@ local function request(force)
     node = node,
     deadline_ms = opts.deadline_ms,
   })
+  set_busy(true)
 end
 
 local function schedule()
@@ -268,10 +349,37 @@ local function accept()
   pcall(vim.api.nvim_win_set_cursor, 0, { new_row, new_col })
 end
 
+function M.busy()
+  return S.busy
+end
+
 function M.setup(user)
   opts = vim.tbl_deep_extend("force", opts, user or {})
   local group = vim.api.nvim_create_augroup("nvim-ai-complete", { clear = true })
 
+  vim.api.nvim_create_autocmd("CursorMovedI", {
+    group = group,
+    callback = function()
+      local info = S.info
+      if not info then
+        return
+      end
+      local cursor = vim.api.nvim_win_get_cursor(0)
+      if cursor[1] - 1 == info.row and cursor[2] == info.col then
+        return
+      end
+      clear_ghost()
+      clear_spin()
+      S.suggestion = nil
+      if vim.b.changedtick == info.tick then
+        -- No edit will supersede the request, so cancel it now.
+        send({ op = "cancel", id = S.active })
+        S.active = 0
+        S.info = nil
+        set_busy(false)
+      end
+    end,
+  })
   vim.api.nvim_create_autocmd("InsertEnter", {
     group = group,
     callback = function()
@@ -290,6 +398,7 @@ function M.setup(user)
       S.info = nil
       send({ op = "cancel", id = S.active })
       S.active = 0
+      set_busy(false)
     end,
   })
 
@@ -308,7 +417,10 @@ end
 function M.dismiss()
   clear_ghost()
   S.suggestion = nil
+  S.info = nil
   send({ op = "cancel", id = S.active })
+  S.active = 0
+  set_busy(false)
 end
 
 function M.next()

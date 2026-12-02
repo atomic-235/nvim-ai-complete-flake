@@ -539,6 +539,18 @@ async fn main() -> std::io::Result<()> {
                     if let Some(worker) = worker.take() {
                         worker.abort();
                     }
+                    // The aborted worker cannot answer, so finish the protocol
+                    // here. The client ignores it when it already reset state.
+                    if msg.id != 0 {
+                        let done = Done {
+                            id: msg.id,
+                            ev: "done",
+                            reason: "cancelled",
+                            items: Vec::new(),
+                            error: None,
+                        };
+                        let _ = tx.send(Out::Done(done));
+                    }
                 }
             }
             "complete" => {
@@ -606,6 +618,7 @@ async fn main() -> std::io::Result<()> {
                     let deadline_at = Instant::now() + deadline;
                     let mut timed_out = false;
                     let mut items: Vec<String> = Vec::new();
+                    let mut last_error: Option<String> = None;
 
                     loop {
                         let remaining = deadline_at.saturating_duration_since(Instant::now());
@@ -614,7 +627,10 @@ async fn main() -> std::io::Result<()> {
                                 items = found;
                                 break;
                             }
-                            Ok(Some(_)) => continue, // error/empty: wait for the other
+                            // Keep the reason a failed model failed, so the
+                            // client can tell an outage from "nothing useful".
+                            Ok(Some(Ok(Err(err)))) => last_error = Some(err),
+                            Ok(Some(_)) => continue,
                             Ok(None) => break,
                             Err(_) => {
                                 timed_out = true;
@@ -632,6 +648,8 @@ async fn main() -> std::io::Result<()> {
                             "ok"
                         } else if timed_out {
                             "timeout"
+                        } else if last_error.is_some() {
+                            "error"
                         } else {
                             "none"
                         }
@@ -647,7 +665,7 @@ async fn main() -> std::io::Result<()> {
                         ev: "done",
                         reason,
                         items,
-                        error: None,
+                        error: if reason == "error" { last_error } else { None },
                     };
                     let _ = tx.send(Out::Done(done));
                 }));
@@ -659,6 +677,9 @@ async fn main() -> std::io::Result<()> {
     if let Some(worker) = worker.take() {
         let _ = timeout(Duration::from_millis(DEFAULT_DEADLINE_MS + 500), worker).await;
     }
-    writer_handle.abort();
+    // Close the channel and let the writer drain: aborting it here would drop
+    // a final `done` (e.g. the one for a cancel) when stdin closes.
+    drop(tx);
+    let _ = writer_handle.await;
     Ok(())
 }
