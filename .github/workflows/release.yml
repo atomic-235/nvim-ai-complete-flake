@@ -77,7 +77,7 @@ jobs:
             gh release create "v${VERSION}" --title "nvim-ai-complete ${VERSION}" \
               --notes "Static nvim-ai-complete ${VERSION}."
           fi
-          gh release upload "v${VERSION}" nvim-ai-complete-linux-x86_64 --clobber
+          gh release upload "v${VERSION}" nvim-ai-complete-linux-x86_64
 
       # The published asset must satisfy the flake's fixed-output check before
       # the commit points consumers at it.

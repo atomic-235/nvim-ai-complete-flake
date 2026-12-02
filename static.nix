@@ -16,7 +16,9 @@ pkgs.pkgsStatic.rustPlatform.buildRustPackage {
 
   src = lib.cleanSourceWith {
     src = ./.;
-    filter = path: _: baseNameOf path != "target";
+    filter = path: type:
+      let base = baseNameOf (toString path); in
+      type == "directory" || base == "Cargo.toml" || base == "Cargo.lock" || lib.hasPrefix "src" (toString path);
   };
   cargoLock.lockFile = ./Cargo.lock;
 

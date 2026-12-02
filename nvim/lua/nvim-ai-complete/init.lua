@@ -30,7 +30,43 @@ local S = {
   timer = nil,
   ghost = nil,
   suggestion = nil,
+  info = nil,
+  done_id = 0,
+  warned = false,
 }
+
+local deny = {
+  "%.env", "secrets?/", "/dev/shm/", "%.age$", "%.pem$", "%.key$",
+  "id_[rd]sa", "id_ed25519", "sops", "password", "keepass",
+}
+
+local function denied(buf)
+  if vim.b[buf].nvim_ai_complete_disable then
+    return true
+  end
+  local bt = vim.bo[buf].buftype
+  if bt ~= "" or not vim.bo[buf].modifiable then
+    return true
+  end
+  local name = vim.api.nvim_buf_get_name(buf)
+  for _, pat in ipairs(deny) do
+    if name:find(pat) then
+      return true
+    end
+  end
+  return false
+end
+
+local function clip_chars(str, max, from_start)
+  local n = vim.fn.strchars(str)
+  if n <= max then
+    return str
+  end
+  if from_start then
+    return vim.fn.strcharpart(str, 0, max)
+  end
+  return vim.fn.strcharpart(str, n - max, max)
+end
 
 local function send(msg)
   if not S.job then
@@ -67,18 +103,46 @@ local function render(text)
   })
 end
 
+local function current_request()
+  local info = S.info
+  if not info then
+    return false
+  end
+  local buf = vim.api.nvim_get_current_buf()
+  if buf ~= info.buf or vim.api.nvim_get_mode().mode:sub(1, 1) ~= "i" then
+    return false
+  end
+  local cursor = vim.api.nvim_win_get_cursor(0)
+  return cursor[1] - 1 == info.row
+    and cursor[2] == info.col
+    and vim.b.changedtick == info.tick
+end
+
 local function handle(obj)
   if not obj or obj.id ~= S.active then
     return
   end
-  if obj.ev == "partial" then
-    if vim.b.changedtick == S.tick then
-      render(obj.text)
+  if obj.ev ~= "done" and obj.id == S.done_id then
+    return
+  end
+  if not current_request() then
+    return
+  end
+  if obj.op == "hello" then
+    S.ready = obj.proto == 1
+    if not S.ready and not S.warned then
+      S.warned = true
+      vim.notify("nvim-ai-complete: daemon protocol mismatch", vim.log.levels.WARN)
     end
+    return
+  end
+  if obj.ev == "partial" then
+    render(obj.text)
   elseif obj.ev == "done" then
+    S.done_id = obj.id
     S.items = obj.items or {}
     S.idx = 1
-    if S.items[1] and vim.b.changedtick == S.tick then
+    if S.items[1] then
       render(S.items[1])
     else
       clear_ghost()
@@ -114,10 +178,18 @@ local function start()
     on_exit = function()
       S.job = nil
       S.ready = false
+      S.recv = ""
+      S.active = 0
+      S.info = nil
+      clear_ghost()
     end,
   })
   if S.job <= 0 then
     S.job = nil
+    if not S.warned then
+      S.warned = true
+      vim.notify("nvim-ai-complete: cannot start " .. opts.bin, vim.log.levels.ERROR)
+    end
     return
   end
   send({ op = "hello", proto = 1 })
@@ -133,6 +205,9 @@ local function request(force)
   end
 
   local buf = vim.api.nvim_get_current_buf()
+  if denied(buf) then
+    return
+  end
   local row, col = unpack(vim.api.nvim_win_get_cursor(0))
   local line = vim.api.nvim_buf_get_lines(buf, row - 1, row, false)[1] or ""
   local before_lines = vim.api.nvim_buf_get_lines(buf, math.max(0, row - 61), row - 1, false)
@@ -149,14 +224,16 @@ local function request(force)
   S.req = S.req + 1
   S.active = S.req
   S.tick = vim.b.changedtick
+  S.info = { buf = buf, row = row - 1, col = col, tick = S.tick }
+  S.done_id = 0
   clear_ghost()
 
   send({ op = "cancel", id = S.req - 1 })
   send({
     op = "complete",
     id = S.req,
-    before = before:sub(-6000),
-    after = after:sub(1, 1500),
+    before = clip_chars(before, 6000, false),
+    after = clip_chars(after, 1500, true),
     filetype = vim.bo.filetype,
     line_prefix = line:sub(1, col),
     node = node,
@@ -175,14 +252,17 @@ end
 
 local function accept()
   local text = S.suggestion
-  clear_ghost()
-  S.suggestion = nil
-  if not text then
+  if not text or not current_request() then
     return
   end
+  clear_ghost()
+  S.suggestion = nil
+  -- keep the insertion in its own undo block
+  vim.o.undolevels = vim.o.undolevels
   local row, col = unpack(vim.api.nvim_win_get_cursor(0))
   local lines = vim.split(text, "\n", { plain = true })
   vim.api.nvim_buf_set_text(0, row - 1, col, row - 1, col, lines)
+  S.info = nil
   local new_row = row - 1 + #lines
   local new_col = #lines == 1 and (col + #text) or #lines[#lines]
   pcall(vim.api.nvim_win_set_cursor, 0, { new_row, new_col })
@@ -202,14 +282,14 @@ function M.setup(user)
     group = group,
     callback = schedule,
   })
-  vim.api.nvim_create_autocmd({ "InsertLeave", "BufLeave", "ModeChanged" }, {
+  vim.api.nvim_create_autocmd({ "InsertLeave", "BufLeave" }, {
     group = group,
     callback = function()
-      if vim.fn.mode() ~= "i" then
-        clear_ghost()
-        S.suggestion = nil
-        send({ op = "cancel", id = S.active })
-      end
+      clear_ghost()
+      S.suggestion = nil
+      S.info = nil
+      send({ op = "cancel", id = S.active })
+      S.active = 0
     end,
   })
 

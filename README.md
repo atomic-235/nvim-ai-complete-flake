@@ -35,7 +35,7 @@ normalised, deduplicated and capped. A second model
 ## Environment
 
 `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `NVIM_AI_COMPLETE_MODEL` (fallback
-`AI_MODEL_FAST`), `NVIM_AI_COMPLETE_FALLBACK_MODEL`, `NVIM_AI_COMPLETE_TIMEOUT`.
+`AI_MODEL_FAST`), `NVIM_AI_COMPLETE_FALLBACK_MODEL`.
 `HTTPS_PROXY` is honoured, and `SSL_CERT_FILE` is trusted via
 `rustls-tls-native-roots`.
 

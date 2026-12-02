@@ -19,10 +19,7 @@
           default = pkgs.callPackage ./package.nix { };
           static = pkgs.callPackage ./static.nix { };
           nvim-ai-complete = default;
-          nvim-plugin = pkgs.runCommand "nvim-ai-complete-nvim" { } ''
-            mkdir -p $out
-            cp -r ${./nvim}/. $out/
-          '';
+          nvim-plugin = pkgs.callPackage ./nvim-plugin.nix { };
         }
       );
 
