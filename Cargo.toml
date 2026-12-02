@@ -1,0 +1,30 @@
+[package]
+name = "nvim-ai-complete"
+version = "0.1.0"
+edition = "2021"
+description = "Inline code completion daemon for Neovim backed by any OpenAI-compatible chat endpoint"
+license = "MIT"
+
+[dependencies]
+tokio = { version = "1", features = [
+  "rt-multi-thread",
+  "io-util",
+  "io-std",
+  "macros",
+  "time",
+  "sync",
+] }
+reqwest = { version = "0.12", default-features = false, features = [
+  "json",
+  "stream",
+  "rustls-tls-native-roots",
+] }
+futures-util = "0.3"
+eventsource-stream = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
