@@ -10,6 +10,8 @@
 -- R6 Pure cursor moves cancel; stale responses never render.
 -- R7 Outcomes are reported: timeout/none/error/hello-error are never silent.
 -- R8 Denied buffers never request; the keybindings exist.
+-- R9 visible() reports whether a suggestion is showing, so a key shared with
+--    another plugin (e.g. <CR>) can accept it or fall through.
 
 local client = require("nvim-ai-complete")
 local here = vim.env.TEST_DIR
@@ -229,6 +231,28 @@ add_test("accept inserts and clears ghost", {
     eq(vim.api.nvim_get_current_line(), "  return a + b", "accepted line")
     eq(ghost(), nil, "ghost after accept")
     eq(client.busy(), false, "busy after accept")
+  end),
+})
+
+add_test("visible tracks the pending suggestion", {
+  at(0, function()
+    scenario({ { events = { { delay_ms = 150, ev = "done", reason = "ok", items = { "return a + b" } } } } })
+    new_buffer({ "function M.add(a, b)", "  " })
+  end),
+  at(100, function()
+    eq(client.visible(), false, "visible before the trigger")
+    feed("<S-Tab>")
+  end),
+  at(180, function()
+    eq(client.busy(), true, "busy while waiting")
+    eq(client.visible(), false, "visible while only the spinner shows")
+  end),
+  at(400, function()
+    eq(client.visible(), true, "visible with a rendered ghost")
+    feed("<A-A>")
+  end),
+  at(550, function()
+    eq(client.visible(), false, "visible after accept")
   end),
 })
 

@@ -425,6 +425,12 @@ function M.busy()
   return S.busy
 end
 
+-- Whether a suggestion is currently rendered as ghost text, so a key shared
+-- with another plugin (e.g. <CR>) can accept it or fall through.
+function M.visible()
+  return S.suggestion ~= nil
+end
+
 function M.calibrate()
   if S.calibrating then
     echo_status("calibration already running")
